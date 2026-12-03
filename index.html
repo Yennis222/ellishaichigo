@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>이쌰의 딸기 냠냠 | Isya's Strawberry Snack</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; touch-action: none; }
+  body {
+    font-family: "Jua", "Baloo 2", "Comic Sans MS", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    background: linear-gradient(#bfe9ff, #fff6e5 70%, #c9f0b4 70%, #a8e08f);
+    user-select: none; -webkit-user-select: none;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  .screen {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px; text-align: center;
+    background: rgba(255, 250, 240, 0.88); padding: 24px;
+  }
+  .hidden { display: none; }
+  h1 { font-size: clamp(32px, 7vw, 64px); color: #e2364b; text-shadow: 3px 3px 0 #ffd1d8; }
+  p { font-size: clamp(18px, 3.6vw, 28px); color: #5a4a42; line-height: 1.4; }
+  .big-berry { font-size: clamp(60px, 14vw, 120px); animation: bob 1.2s ease-in-out infinite; }
+  @keyframes bob { 50% { transform: translateY(-12px) rotate(6deg); } }
+  button {
+    font: inherit; font-size: clamp(22px, 4.5vw, 36px); color: white;
+    background: #ff5a6e; border: none; border-radius: 999px;
+    padding: 14px 44px; box-shadow: 0 6px 0 #c9354a; cursor: pointer;
+  }
+  button:active { transform: translateY(4px); box-shadow: 0 2px 0 #c9354a; }
+  .goal-pick { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+  .goal-pick button { font-size: clamp(18px, 3.5vw, 26px); padding: 10px 22px; background: #ffb347; box-shadow: 0 5px 0 #d4871c; }
+  .goal-pick button.on { background: #4cb35a; box-shadow: 0 5px 0 #2f8a3c; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="startScreen" class="screen">
+  <div class="big-berry">🍓</div>
+  <h1>이쌰의 딸기 냠냠</h1>
+  <p>이쌰를 움직여서 떨어지는 딸기를 먹어요!<br>Move Isya and catch the strawberries!</p>
+  <p>몇 개 먹을까요? How many?</p>
+  <div class="goal-pick" id="goalPick">
+    <button data-goal="5">5</button>
+    <button data-goal="10" class="on">10</button>
+    <button data-goal="20">20</button>
+  </div>
+  <button id="startBtn">시작! Start</button>
+</div>
+
+<div id="winScreen" class="screen hidden">
+  <div class="big-berry">😋</div>
+  <h1 id="winTitle">배불러요!</h1>
+  <p id="winText"></p>
+  <button id="againBtn">다시 하기 Play again</button>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const startScreen = document.getElementById('startScreen');
+  const winScreen = document.getElementById('winScreen');
+
+  // ---- Optional: put an "isya.png" next to this file to use your own Isya picture ----
+  const customImg = new Image();
+  let useCustomImg = false;
+  customImg.onload = () => { useCustomImg = true; };
+  customImg.src = 'isya.png';
+
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W * DPR; canvas.height = H * DPR;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    player.r = Math.max(34, Math.min(W, H) * 0.085);
+    player.y = H * 0.86 - player.r * 0.3;
+    if (!player.x) player.x = W / 2;
+    player.x = Math.min(Math.max(player.x, player.r), W - player.r);
+  }
+
+  const player = { x: 0, y: 0, r: 50, targetX: null, chew: 0, face: 1 };
+  let berries = [], pops = [], confetti = [], clouds = [];
+  let eaten = 0, goal = 10, state = 'start', spawnTimer = 0, lastT = 0;
+  const keys = { left: false, right: false };
+
+  // ---------- Sound (tiny WebAudio "pop") ----------
+  let audio = null;
+  function sound(freq, dur = 0.12, type = 'sine') {
+    try {
+      if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.type = type; o.frequency.setValueAtTime(freq, audio.currentTime);
+      o.frequency.exponentialRampToValueAtTime(freq * 1.8, audio.currentTime + dur);
+      g.gain.setValueAtTime(0.25, audio.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+      o.connect(g); g.connect(audio.destination);
+      o.start(); o.stop(audio.currentTime + dur);
+    } catch (e) {}
+  }
+  function cheer() { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => sound(f, 0.2, 'triangle'), i * 130)); }
+
+  // ---------- Input ----------
+  function pointerX(e) { return e.touches ? e.touches[0].clientX : e.clientX; }
+  canvas.addEventListener('pointerdown', e => { player.targetX = e.clientX; });
+  canvas.addEventListener('pointermove', e => { if (e.pressure > 0 || e.pointerType === 'mouse') player.targetX = e.clientX; });
+  canvas.addEventListener('touchmove', e => { player.targetX = pointerX(e); e.preventDefault(); }, { passive: false });
+  window.addEventListener('keydown', e => {
+    if (e.key === 'ArrowLeft') { keys.left = true; player.targetX = null; }
+    if (e.key === 'ArrowRight') { keys.right = true; player.targetX = null; }
+  });
+  window.addEventListener('keyup', e => {
+    if (e.key === 'ArrowLeft') keys.left = false;
+    if (e.key === 'ArrowRight') keys.right = false;
+  });
+
+  document.querySelectorAll('#goalPick button').forEach(b => b.addEventListener('click', () => {
+    document.querySelectorAll('#goalPick button').forEach(x => x.classList.remove('on'));
+    b.classList.add('on'); goal = +b.dataset.goal; sound(600);
+  }));
+  document.getElementById('startBtn').addEventListener('click', startGame);
+  document.getElementById('againBtn').addEventListener('click', () => {
+    winScreen.classList.add('hidden'); startScreen.classList.remove('hidden'); state = 'start';
+  });
+
+  function startGame() {
+    startScreen.classList.add('hidden');
+    eaten = 0; berries = []; pops = []; confetti = []; spawnTimer = 0.3;
+    player.x = W / 2; player.targetX = null; state = 'play'; sound(700);
+  }
+
+  function win() {
+    state = 'win'; cheer();
+    for (let i = 0; i < 140; i++) confetti.push({
+      x: Math.random() * W, y: -Math.random() * H * 0.5, vy: 80 + Math.random() * 160,
+      vx: (Math.random() - 0.5) * 80, rot: Math.random() * 6, c: ['#ff5a6e', '#ffd23f', '#4cb35a', '#4aa8ff', '#c77dff'][i % 5]
+    });
+    setTimeout(() => {
+      document.getElementById('winText').innerHTML =
+        `이쌰가 딸기를 <b>${goal}개</b> 먹었어요! 🍓<br>Isya ate <b>${goal}</b> strawberries!`;
+      winScreen.classList.remove('hidden');
+    }, 1300);
+  }
+
+  // ---------- Spawning ----------
+  function spawnBerry() {
+    const s = Math.max(22, Math.min(W, H) * 0.045);
+    berries.push({
+      x: s + Math.random() * (W - s * 2), y: -s, s,
+      vy: H * (0.16 + Math.random() * 0.08 + Math.min(eaten, 20) * 0.006),
+      wob: Math.random() * 6, golden: Math.random() < 0.08
+    });
+  }
+
+  // ---------- Drawing ----------
+  function drawStrawberry(x, y, s, wob = 0, golden = false) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(Math.sin(wob) * 0.15);
+    // body
+    ctx.beginPath();
+    ctx.moveTo(0, s * 1.05);
+    ctx.bezierCurveTo(-s * 1.15, s * 0.35, -s * 1.05, -s * 0.75, 0, -s * 0.55);
+    ctx.bezierCurveTo(s * 1.05, -s * 0.75, s * 1.15, s * 0.35, 0, s * 1.05);
+    const g = ctx.createRadialGradient(-s * 0.3, -s * 0.2, s * 0.1, 0, 0, s * 1.2);
+    if (golden) { g.addColorStop(0, '#fff3a6'); g.addColorStop(1, '#f2b600'); }
+    else { g.addColorStop(0, '#ff7a85'); g.addColorStop(1, '#e0213a'); }
+    ctx.fillStyle = g; ctx.fill();
+    // seeds
+    ctx.fillStyle = golden ? '#fff' : '#ffe27a';
+    const seeds = [[-0.45, -0.15], [0, -0.2], [0.45, -0.15], [-0.3, 0.25], [0.3, 0.25], [0, 0.6], [-0.6, 0.15], [0.6, 0.15]];
+    seeds.forEach(([a, b]) => { ctx.beginPath(); ctx.ellipse(a * s, b * s, s * 0.05, s * 0.09, 0, 0, Math.PI * 2); ctx.fill(); });
+    // leaves
+    ctx.fillStyle = '#3fa34d';
+    for (let i = 0; i < 5; i++) {
+      ctx.save(); ctx.translate(0, -s * 0.6); ctx.rotate(-1 + i * 0.5);
+      ctx.beginPath(); ctx.ellipse(0, -s * 0.18, s * 0.13, s * 0.32, 0, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+    }
+    ctx.fillStyle = '#2d7a38'; ctx.fillRect(-s * 0.05, -s * 1.05, s * 0.1, s * 0.3);
+    if (golden) { ctx.fillStyle = '#fff'; ctx.font = `${s * 0.7}px sans-serif`; ctx.textAlign = 'center'; ctx.fillText('✨', s * 0.8, -s * 0.6); }
+    ctx.restore();
+  }
+
+  function nearestBerryDist() {
+    let d = Infinity;
+    berries.forEach(b => { const dd = Math.hypot(b.x - player.x, b.y - player.y); if (dd < d) d = dd; });
+    return d;
+  }
+
+  function drawIsya(t) {
+    const { x, y, r } = player;
+    const bounce = Math.sin(t * 6) * r * 0.04 + (player.chew > 0 ? Math.sin(player.chew * 30) * r * 0.05 : 0);
+    ctx.save(); ctx.translate(x, y + bounce);
+
+    // shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.12)';
+    ctx.beginPath(); ctx.ellipse(0, r * 0.95, r * 0.85, r * 0.18, 0, 0, Math.PI * 2); ctx.fill();
+
+    if (useCustomImg) {
+      const s = r * 2.2, ratio = customImg.height / customImg.width;
+      ctx.scale(player.face, 1);
+      ctx.drawImage(customImg, -s / 2, r - s * ratio, s, s * ratio);
+      ctx.restore();
+      drawName(x, y + r * 1.25);
+      return;
+    }
+
+    const open = player.chew > 0 ? 0.25 + Math.abs(Math.sin(player.chew * 25)) * 0.25
+               : (nearestBerryDist() < r * 3 ? 0.45 : 0);
+
+    // ears
+    ctx.fillStyle = '#ffc2cf';
+    [-1, 1].forEach(sd => {
+      ctx.beginPath(); ctx.ellipse(sd * r * 0.55, -r * 0.85, r * 0.22, r * 0.38, sd * 0.35, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ff9fb4';
+      ctx.beginPath(); ctx.ellipse(sd * r * 0.55, -r * 0.82, r * 0.11, r * 0.24, sd * 0.35, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffc2cf';
+    });
+    // body
+    const g = ctx.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.1, 0, 0, r * 1.1);
+    g.addColorStop(0, '#fff0f3'); g.addColorStop(1, '#ffc2cf');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.ellipse(0, 0, r, r * 0.92, 0, 0, Math.PI * 2); ctx.fill();
+    // feet
+    ctx.fillStyle = '#ffadc0';
+    [-1, 1].forEach(sd => { ctx.beginPath(); ctx.ellipse(sd * r * 0.45, r * 0.85, r * 0.25, r * 0.13, 0, 0, Math.PI * 2); ctx.fill(); });
+    // eyes
+    const lx = player.face * r * 0.06;
+    ctx.fillStyle = '#3a2a2a';
+    if (player.chew > 0) { // happy closed eyes
+      ctx.lineWidth = r * 0.07; ctx.strokeStyle = '#3a2a2a'; ctx.lineCap = 'round';
+      [-1, 1].forEach(sd => { ctx.beginPath(); ctx.arc(sd * r * 0.35 + lx, -r * 0.18, r * 0.12, Math.PI * 1.1, Math.PI * 1.9); ctx.stroke(); });
+    } else {
+      [-1, 1].forEach(sd => {
+        ctx.fillStyle = '#3a2a2a';
+        ctx.beginPath(); ctx.ellipse(sd * r * 0.35 + lx, -r * 0.18, r * 0.1, r * 0.13, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.beginPath(); ctx.arc(sd * r * 0.35 + lx + r * 0.03, -r * 0.23, r * 0.04, 0, Math.PI * 2); ctx.fill();
+      });
+    }
+    // cheeks
+    ctx.fillStyle = 'rgba(255,110,140,0.45)';
+    [-1, 1].forEach(sd => { ctx.beginPath(); ctx.ellipse(sd * r * 0.6 + lx, r * 0.08, r * 0.14, r * 0.09, 0, 0, Math.PI * 2); ctx.fill(); });
+    // mouth
+    ctx.fillStyle = '#b8323f';
+    if (open > 0) {
+      ctx.beginPath(); ctx.ellipse(lx, r * 0.18, r * 0.2, r * open * 0.5, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ff7a8a';
+      ctx.beginPath(); ctx.ellipse(lx, r * 0.18 + r * open * 0.25, r * 0.12, r * open * 0.2, 0, 0, Math.PI * 2); ctx.fill();
+    } else {
+      ctx.strokeStyle = '#b8323f'; ctx.lineWidth = r * 0.06; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.arc(lx, r * 0.1, r * 0.12, Math.PI * 0.15, Math.PI * 0.85); ctx.stroke();
+    }
+    ctx.restore();
+    drawName(x, y + r * 1.25);
+  }
+
+  function drawName(x, y) {
+    ctx.font = `bold ${Math.max(16, player.r * 0.38)}px "Jua", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 5; ctx.strokeStyle = '#fff'; ctx.strokeText('이쌰', x, y);
+    ctx.fillStyle = '#e2364b'; ctx.fillText('이쌰', x, y);
+  }
+
+  function drawCounter() {
+    // strawberry slots across the top so children can count
+    const perRow = Math.min(goal, 10), rows = Math.ceil(goal / 10);
+    const slot = Math.min(W / (perRow + 1.5), 52), s = slot * 0.36;
+    const startX = W / 2 - (perRow - 1) * slot / 2;
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    roundRect(startX - slot * 0.75, 10, (perRow - 1) * slot + slot * 1.5, rows * slot + 14, 18); ctx.fill();
+    for (let i = 0; i < goal; i++) {
+      const cx = startX + (i % 10) * slot, cy = 17 + slot / 2 + Math.floor(i / 10) * slot;
+      if (i < eaten) drawStrawberry(cx, cy, s);
+      else { ctx.strokeStyle = '#f1a8b2'; ctx.lineWidth = 2; ctx.setLineDash([4, 4]);
+        ctx.beginPath(); ctx.arc(cx, cy, s * 0.9, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]); }
+    }
+    // big number
+    ctx.font = `bold ${Math.max(28, slot * 0.9)}px "Jua", sans-serif`;
+    ctx.textAlign = 'center'; ctx.lineWidth = 6; ctx.strokeStyle = '#fff';
+    const label = `${eaten} / ${goal}`;
+    const ly = 24 + rows * slot + Math.max(28, slot * 0.9);
+    ctx.strokeText(label, W / 2, ly); ctx.fillStyle = '#e2364b'; ctx.fillText(label, W / 2, ly);
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+
+  function drawBackground(t) {
+    if (!clouds.length) for (let i = 0; i < 4; i++) clouds.push({ x: Math.random() * W, y: 60 + Math.random() * H * 0.35, s: 0.6 + Math.random() * 0.8 });
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    clouds.forEach(c => {
+      c.x += 0.15 * c.s; if (c.x > W + 120) c.x = -120;
+      [[0, 0, 30], [28, -12, 26], [55, 0, 28], [28, 8, 30]].forEach(([dx, dy, rr]) => {
+        ctx.beginPath(); ctx.arc(c.x + dx * c.s, c.y + dy * c.s, rr * c.s, 0, Math.PI * 2); ctx.fill();
+      });
+    });
+    // grass flowers
+    const gy = H * 0.7;
+    for (let i = 0; i < 12; i++) {
+      const fx = (i + 0.5) * W / 12, fy = gy + 30 + (i % 3) * 25;
+      ctx.fillStyle = ['#fff', '#ffd23f', '#ff9fb4'][i % 3];
+      for (let p = 0; p < 5; p++) { ctx.beginPath(); ctx.arc(fx + Math.cos(p * 1.26) * 6, fy + Math.sin(p * 1.26) * 6, 4, 0, Math.PI * 2); ctx.fill(); }
+      ctx.fillStyle = '#ffb347'; ctx.beginPath(); ctx.arc(fx, fy, 3.5, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  // ---------- Main loop ----------
+  function update(dt) {
+    // movement
+    const speed = W * 0.9;
+    if (keys.left) player.x -= speed * dt;
+    if (keys.right) player.x += speed * dt;
+    if (player.targetX != null) player.x += (player.targetX - player.x) * Math.min(1, dt * 12);
+    if (keys.left) player.face = -1; else if (keys.right) player.face = 1;
+    else if (player.targetX != null && Math.abs(player.targetX - player.x) > 4) player.face = player.targetX < player.x ? -1 : 1;
+    player.x = Math.min(Math.max(player.x, player.r), W - player.r);
+    if (player.chew > 0) player.chew = Math.max(0, player.chew - dt);
+
+    if (state === 'play') {
+      spawnTimer -= dt;
+      if (spawnTimer <= 0) { spawnBerry(); spawnTimer = Math.max(0.55, 1.2 - eaten * 0.02) + Math.random() * 0.4; }
+    }
+
+    berries.forEach(b => { b.y += b.vy * dt; b.wob += dt * 4; });
+    berries = berries.filter(b => {
+      if (state === 'play' && Math.hypot(b.x - player.x, b.y - (player.y - player.r * 0.1)) < player.r * 0.9 + b.s * 0.7) {
+        const add = b.golden ? 2 : 1;
+        eaten = Math.min(goal, eaten + add);
+        player.chew = 0.45;
+        sound(b.golden ? 880 : 440 + eaten * 25, 0.13, b.golden ? 'triangle' : 'sine');
+        pops.push({ x: b.x, y: b.y - player.r * 0.5, life: 1, txt: b.golden ? '+2 ✨' : '냠! +1' });
+        for (let i = 0; i < 8; i++) pops.push({ x: b.x, y: b.y, vx: (Math.random() - 0.5) * 220, vy: -Math.random() * 220, life: 0.7, dot: true });
+        if (eaten >= goal) win();
+        return false;
+      }
+      return b.y < H + b.s * 2;
+    });
+
+    pops.forEach(p => { p.life -= dt; if (p.dot) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 500 * dt; } else p.y -= 50 * dt; });
+    pops = pops.filter(p => p.life > 0);
+    confetti.forEach(c => { c.y += c.vy * dt; c.x += c.vx * dt; c.rot += dt * 5; });
+    confetti = confetti.filter(c => c.y < H + 20);
+  }
+
+  function draw(t) {
+    ctx.clearRect(0, 0, W, H);
+    drawBackground(t);
+    berries.forEach(b => drawStrawberry(b.x, b.y, b.s, b.wob, b.golden));
+    drawIsya(t);
+    pops.forEach(p => {
+      ctx.globalAlpha = Math.max(0, p.life);
+      if (p.dot) { ctx.fillStyle = '#ff5a6e'; ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, Math.PI * 2); ctx.fill(); }
+      else {
+        ctx.font = `bold ${Math.max(22, player.r * 0.5)}px "Jua", sans-serif`; ctx.textAlign = 'center';
+        ctx.lineWidth = 5; ctx.strokeStyle = '#fff'; ctx.strokeText(p.txt, p.x, p.y);
+        ctx.fillStyle = '#e2364b'; ctx.fillText(p.txt, p.x, p.y);
+      }
+      ctx.globalAlpha = 1;
+    });
+    confetti.forEach(c => { ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.rot); ctx.fillStyle = c.c; ctx.fillRect(-5, -3, 10, 6); ctx.restore(); });
+    if (state !== 'start') drawCounter();
+  }
+
+  function loop(ts) {
+    const t = ts / 1000, dt = Math.min(0.05, t - (lastT || t)); lastT = t;
+    update(dt); draw(t);
+    requestAnimationFrame(loop);
+  }
+
+  window.addEventListener('resize', resize);
+  resize();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
